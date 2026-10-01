@@ -2140,41 +2140,35 @@ public class SyncGatewayClient extends DB {
 
   private void warmupChannelCache() {
     long userId = 0;
-    System.err.println("Warming up channel cache for all users...");
+    String port = (useAuth) ? portPublic : portAdmin;
+    System.err.println("Warming up channel cache for all users on " + hosts.length + " hosts...");
     System.err.println("Total users: " + totalUsers);
     while (userId < (totalUsers + insertUsersStart)) {
       userId = (long) sgUsersWarmup.nextValue() + insertUsersStart;
       if (userId < (totalUsers + insertUsersStart)) {
-        try {
-          Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
-          timer.start();
-          String userName = DEFAULT_USERNAME_PREFIX + userId;
-          System.err.println("Warming up channel cache for user " + userName);
-          String port = (useAuth) ? portPublic : portAdmin;
-          String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + "_changes";
-          System.err.println("The full url is: " + fullUrl);
-          HttpGet request = new HttpGet(fullUrl);
-
-          for (int i = 0; i < headers.length; i = i + 2) {
-            request.setHeader(headers[i], headers[i + 1]);
+        String userName = DEFAULT_USERNAME_PREFIX + userId;
+        String auth = userName + ":" + password;
+        byte[] encodedAuth = Base64.encodeBase64(auth.getBytes(Charset.forName("US-ASCII")));
+        String authHeader = "Basic " + new String(encodedAuth);
+        // The channel cache is per Sync Gateway node, so warm up every host rather than a random one
+        for (String warmupHost : hosts) {
+          try {
+            String fullUrl = http + warmupHost + ":" + port + documentEndpoint + "_changes";
+            System.err.println("Warming up channel cache for user " + userName + " on " + fullUrl);
+            HttpGet request = new HttpGet(fullUrl);
+            for (int i = 0; i < headers.length; i = i + 2) {
+              request.setHeader(headers[i], headers[i + 1]);
+            }
+            request.setHeader(HttpHeaders.AUTHORIZATION, authHeader);
+            CloseableHttpResponse response = restClient.execute(request);
+            System.err.println("Response code is " + response.getStatusLine().getStatusCode());
+            response.close();
+          } catch (Exception e) {
+            System.err.println("Failed to warmup channel cache for user " + userId + " on " + warmupHost
+                + ": " + e + ", skipping...");
           }
-          String auth = userName + ":" + password;
-          byte[] encodedAuth = Base64.encodeBase64(auth.getBytes(Charset.forName("US-ASCII")));
-          String authHeader = "Basic " + new String(encodedAuth);
-          request.setHeader(HttpHeaders.AUTHORIZATION, authHeader);
-          System.err.println("The request is: " + request);
-          CloseableHttpResponse response = restClient.execute(request);
-          System.err.println("The response is: " + response);
-          int responseCode = response.getStatusLine().getStatusCode();
-          System.err.println("Response code is " + responseCode);
-          response.close();
-          restClient.close();
         }
-        catch (Exception e) {
-          System.err.println("The exception is " + e);
-          System.err.println("Failed to warmup channel cache for user " + userId + ", skipping...");
-        }
-     }
+      }
     }
   }
 

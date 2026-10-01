@@ -1931,28 +1931,36 @@ public class SyncGateway3Client extends DB {
     ObjectNode root = factory.objectNode();
     ObjectNode access = factory.objectNode();
     access.set("admin_channels", channels);
+    for (Map.Entry<String, List<String>> entry : getCollectionsForUser(id).entrySet()) {
+      ObjectNode colls = factory.objectNode();
+      for (String collection : entry.getValue()) {
+        colls.set(collection, access);
+      }
+      root.set(entry.getKey(), colls);
+    }
+    return root;
+  }
+
+  // Scope -> collections a user has access to. Users are created, granted access and
+  // warmed up based on this, so they all need to agree on it.
+  private Map<String, List<String>> getCollectionsForUser(long id) {
+    Map<String, List<String>> userCollections = new LinkedHashMap<>();
     if (this.e2e) {
       // Our current e2e test only use one random user to initiate replication from
       // cblite. As such, we need the user to have access to all collections
       for (String scope : scopes) {
-        ObjectNode colls = factory.objectNode();
-        for (String collection : collections) {
-          colls.set(collection, access);
-        }
-        root.set(scope, colls);
+        userCollections.put(scope, Arrays.asList(collections));
       }
     } else {
-      String scope = scopes[0];
-      ObjectNode colls = factory.objectNode();
-      if (scope.equals("_default")){
-        colls.set("_default", access);
-      }else{
+      String scope = scopes[0]; // single named scope for now
+      if (scope.equals(_DEFAULT)) {
+        userCollections.put(scope, Collections.singletonList(_DEFAULT));
+      } else {
         int currCollectionId = (int) (id / usersPerCollection) + 1;
-        colls.set("collection-" + currCollectionId, access);
+        userCollections.put(scope, Collections.singletonList("collection-" + currCollectionId));
       }
-      root.set(scope, colls); // single named scope for now
     }
-    return root;
+    return userCollections;
   }
 
   private String buildDocumentFromMap(String key, Map<String, ByteIterator> values) {
@@ -2297,50 +2305,54 @@ public class SyncGateway3Client extends DB {
       userId = (long) sgAccessPool.nextValue() + insertUsersStart;
       if (userId < (totalUsers + insertUsersStart)) {
         String userName = DEFAULT_USERNAME_PREFIX + userId;
-        int currCollectionId = (int) (userId / usersPerCollection) + 1;
-        String coll = "collection-" + currCollectionId;
-        insertAccessGrantForCollection(userName, scopes[0], coll);
+        for (Map.Entry<String, List<String>> entry : getCollectionsForUser(userId).entrySet()) {
+          for (String coll : entry.getValue()) {
+            insertAccessGrantForCollection(userName, entry.getKey(), coll);
+          }
+        }
       }
     }
   }
 
   private void warmupChannelCache() {
     long userId = 0;
-    System.out.println("Warming up channel cache for all users...");
+    String port = (useAuth) ? portPublic : portAdmin;
+    System.err.println("Warming up channel cache for all users on " + hosts.length + " hosts...");
     System.err.println("Total users: " + totalUsers);
     while (userId < (totalUsers + insertUsersStart)) {
       userId = (long) sgUsersWarmup.nextValue() + insertUsersStart;
       if (userId < (totalUsers + insertUsersStart)) {
-        try {
-          Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
-          timer.start();
-          String userName = DEFAULT_USERNAME_PREFIX + userId;
-          System.out.println("Warming up channel cache for user " + userName);
-          String port = (useAuth) ? portPublic : portAdmin;
-          String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + "_changes";
-          System.out.println("The full url is: " + fullUrl);
-          HttpGet request = new HttpGet(fullUrl);
-
-          for (int i = 0; i < headers.length; i = i + 2) {
-            request.setHeader(headers[i], headers[i + 1]);
+        String userName = DEFAULT_USERNAME_PREFIX + userId;
+        String auth = userName + ":" + password;
+        byte[] encodedAuth = Base64.encodeBase64(auth.getBytes(Charset.forName("US-ASCII")));
+        String authHeader = "Basic " + new String(encodedAuth);
+        List<String> keyspaces = new ArrayList<>();
+        for (Map.Entry<String, List<String>> entry : getCollectionsForUser(userId).entrySet()) {
+          for (String coll : entry.getValue()) {
+            keyspaces.add(getKeyspace(entry.getKey(), coll));
           }
-          String auth = userName + ":" + password;
-          byte[] encodedAuth = Base64.encodeBase64(auth.getBytes(Charset.forName("US-ASCII")));
-          String authHeader = "Basic " + new String(encodedAuth);
-          request.setHeader(HttpHeaders.AUTHORIZATION, authHeader);
-          System.err.println("The request is: " + request);
-          CloseableHttpResponse response = restClient.execute(request);
-          System.err.println("The response is: " + response);
-          int responseCode = response.getStatusLine().getStatusCode();
-          System.err.println("Response code is " + responseCode);
-          response.close();
-          restClient.close();
         }
-        catch (Exception e) {
-          System.err.println("The exception is " + e);
-          System.err.println("Failed to warmup channel cache for user " + userId + ", skipping...");
+        // The channel cache is per Sync Gateway node, so warm up every host rather than a random one
+        for (String warmupHost : hosts) {
+          for (String keyspace : keyspaces) {
+            try {
+              String fullUrl = http + warmupHost + ":" + port + documentEndpoint + keyspace + "/_changes";
+              System.err.println("Warming up channel cache for user " + userName + " on " + fullUrl);
+              HttpGet request = new HttpGet(fullUrl);
+              for (int i = 0; i < headers.length; i = i + 2) {
+                request.setHeader(headers[i], headers[i + 1]);
+              }
+              request.setHeader(HttpHeaders.AUTHORIZATION, authHeader);
+              CloseableHttpResponse response = restClient.execute(request);
+              System.err.println("Response code is " + response.getStatusLine().getStatusCode());
+              response.close();
+            } catch (Exception e) {
+              System.err.println("Failed to warmup channel cache for user " + userId + " on " + warmupHost
+                  + " (" + keyspace + "): " + e + ", skipping...");
+            }
+          }
         }
-     }
+      }
     }
   }
 
