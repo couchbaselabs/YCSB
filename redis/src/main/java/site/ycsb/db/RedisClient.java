@@ -18,23 +18,31 @@
 /**
  * Redis client binding for YCSB.
  *
- * All YCSB records are mapped to a Redis *hash field*.  For scanning
- * operations, all keys are saved (by an arbitrary hash) in a sorted set.
+ * By default (redis.encoding=hash) all YCSB records are mapped to a Redis
+ * *hash field*.  With redis.encoding=string each record is one JSON string
+ * value instead, so the binding only needs GET, SET and DEL.  For scanning
+ * operations, all keys are saved (by an arbitrary hash) in a sorted set,
+ * but only when the workload scans.
  */
 
 package site.ycsb.db;
 
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
+import org.codehaus.jackson.map.ObjectMapper;
+import org.codehaus.jackson.type.TypeReference;
 import site.ycsb.ByteIterator;
 import site.ycsb.DB;
 import site.ycsb.DBException;
 import site.ycsb.Status;
 import site.ycsb.StringByteIterator;
+import site.ycsb.workloads.CoreWorkload;
 import redis.clients.jedis.BasicCommands;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisCluster;
 import redis.clients.jedis.JedisCommands;
 import redis.clients.jedis.Protocol;
+import redis.clients.jedis.exceptions.JedisException;
 
 import java.io.Closeable;
 import java.io.IOException;
@@ -61,11 +69,54 @@ public class RedisClient extends DB {
   public static final String PASSWORD_PROPERTY = "redis.password";
   public static final String CLUSTER_PROPERTY = "redis.cluster";
   public static final String TIMEOUT_PROPERTY = "redis.timeout";
+  public static final String ENCODING_PROPERTY = "redis.encoding";
+
+  public static final String HASH_ENCODING = "hash";
+  public static final String STRING_ENCODING = "string";
 
   public static final String INDEX_KEY = "_indices";
 
+  private static final ObjectMapper MAPPER = new ObjectMapper();
+  private static final TypeReference<Map<String, String>> RECORD_TYPE =
+      new TypeReference<Map<String, String>>() { };
+
+  private boolean stringEncoding;
+  // Every insert would otherwise ZADD to one key, a hot spot even for workloads that never scan.
+  private boolean indexKeys;
+  private int fieldCount;
+  private boolean reportedFailure;
+
+  /** Reads the encoding settings, so a bad value fails before any connection is made. */
+  void configure(Properties props) throws DBException {
+    String encoding = props.getProperty(ENCODING_PROPERTY, HASH_ENCODING);
+    if (!HASH_ENCODING.equals(encoding) && !STRING_ENCODING.equals(encoding)) {
+      throw new DBException(ENCODING_PROPERTY + " must be " + HASH_ENCODING + " or "
+          + STRING_ENCODING + ", not " + encoding);
+    }
+    stringEncoding = STRING_ENCODING.equals(encoding);
+    boolean scans = Double.parseDouble(props.getProperty(
+        CoreWorkload.SCAN_PROPORTION_PROPERTY, CoreWorkload.SCAN_PROPORTION_PROPERTY_DEFAULT)) > 0;
+    // Otherwise every scan would count as a completed operation.
+    if (stringEncoding && scans) {
+      throw new DBException("Workloads that scan need " + ENCODING_PROPERTY + "=" + HASH_ENCODING);
+    }
+    // Only hash mode keeps the index, and only if it is used.
+    indexKeys = scans;
+    fieldCount = Integer.parseInt(props.getProperty(
+        CoreWorkload.FIELD_COUNT_PROPERTY, CoreWorkload.FIELD_COUNT_PROPERTY_DEFAULT));
+  }
+
+  boolean isStringEncoding() {
+    return stringEncoding;
+  }
+
+  boolean isIndexingKeys() {
+    return indexKeys;
+  }
+
   public void init() throws DBException {
     Properties props = getProperties();
+    configure(props);
     int port;
 
     String portString = props.getProperty(PORT_PROPERTY);
@@ -76,13 +127,18 @@ public class RedisClient extends DB {
     }
     String host = props.getProperty(HOST_PROPERTY);
 
+    String redisTimeout = props.getProperty(TIMEOUT_PROPERTY);
     boolean clusterEnabled = Boolean.parseBoolean(props.getProperty(CLUSTER_PROPERTY));
     if (clusterEnabled) {
       Set<HostAndPort> jedisClusterNodes = new HashSet<>();
       jedisClusterNodes.add(new HostAndPort(host, port));
-      jedis = new JedisCluster(jedisClusterNodes);
+      // Each thread gets a pool per node. Registering each with JMX goes through one lock and
+      // tries names one by one, so with hundreds of threads they never get started.
+      GenericObjectPoolConfig poolConfig = new GenericObjectPoolConfig();
+      poolConfig.setJmxEnabled(false);
+      int timeout = redisTimeout != null ? Integer.parseInt(redisTimeout) : Protocol.DEFAULT_TIMEOUT;
+      jedis = new JedisCluster(jedisClusterNodes, timeout, poolConfig);
     } else {
-      String redisTimeout = props.getProperty(TIMEOUT_PROPERTY);
       if (redisTimeout != null){
         jedis = new Jedis(host, port, Integer.parseInt(redisTimeout));
       } else {
@@ -117,57 +173,139 @@ public class RedisClient extends DB {
 
   // XXX jedis.select(int index) to switch to `table`
 
-  @Override
-  public Status read(String table, String key, Set<String> fields,
-      Map<String, ByteIterator> result) {
-    if (fields == null) {
-      StringByteIterator.putAllAsByteIterators(result, jedis.hgetAll(key));
-    } else {
-      String[] fieldArray =
-          (String[]) fields.toArray(new String[fields.size()]);
-      List<String> values = jedis.hmget(key, fieldArray);
-
-      Iterator<String> fieldIterator = fields.iterator();
-      Iterator<String> valueIterator = values.iterator();
-
-      while (fieldIterator.hasNext() && valueIterator.hasNext()) {
-        result.put(fieldIterator.next(),
-            new StringByteIterator(valueIterator.next()));
-      }
-      assert !fieldIterator.hasNext() && !valueIterator.hasNext();
-    }
-    return result.isEmpty() ? Status.ERROR : Status.OK;
+  static String encode(Map<String, String> record) throws IOException {
+    return MAPPER.writeValueAsString(record);
   }
 
-  @Override
-  public Status insert(String table, String key,
-      Map<String, ByteIterator> values) {
-    if (jedis.hmset(key, StringByteIterator.getStringMap(values))
-        .equals("OK")) {
-      jedis.zadd(INDEX_KEY, hash(key), key);
-      return Status.OK;
+  static Map<String, String> decode(String value) throws IOException {
+    return MAPPER.readValue(value, RECORD_TYPE);
+  }
+
+  /** Copies the requested fields, or all of them when fields is null, into result. */
+  static void putFields(Map<String, String> record, Set<String> fields,
+      Map<String, ByteIterator> result) {
+    for (Map.Entry<String, String> field : record.entrySet()) {
+      if (fields == null || fields.contains(field.getKey())) {
+        result.put(field.getKey(), new StringByteIterator(field.getValue()));
+      }
+    }
+  }
+
+  /**
+   * Counts a failed command as an error. YCSB stops the whole client on an exception from an
+   * operation, so an error reply or a timeout must not escape.
+   */
+  private Status failed(Exception e) {
+    if (!reportedFailure) {
+      reportedFailure = true;
+      System.err.println("Redis operation failed: " + e);
     }
     return Status.ERROR;
   }
 
   @Override
+  public Status read(String table, String key, Set<String> fields,
+      Map<String, ByteIterator> result) {
+    try {
+      if (stringEncoding) {
+        String value = jedis.get(key);
+        if (value == null) {
+          return Status.ERROR;
+        }
+        putFields(decode(value), fields, result);
+      } else if (fields == null) {
+        StringByteIterator.putAllAsByteIterators(result, jedis.hgetAll(key));
+      } else {
+        String[] fieldArray =
+            (String[]) fields.toArray(new String[fields.size()]);
+        List<String> values = jedis.hmget(key, fieldArray);
+
+        Iterator<String> fieldIterator = fields.iterator();
+        Iterator<String> valueIterator = values.iterator();
+
+        while (fieldIterator.hasNext() && valueIterator.hasNext()) {
+          result.put(fieldIterator.next(),
+              new StringByteIterator(valueIterator.next()));
+        }
+        assert !fieldIterator.hasNext() && !valueIterator.hasNext();
+      }
+      return result.isEmpty() ? Status.ERROR : Status.OK;
+    } catch (IOException | JedisException e) {
+      return failed(e);
+    }
+  }
+
+  @Override
+  public Status insert(String table, String key,
+      Map<String, ByteIterator> values) {
+    try {
+      if (stringEncoding) {
+        return "OK".equals(jedis.set(key, encode(StringByteIterator.getStringMap(values))))
+            ? Status.OK : Status.ERROR;
+      }
+      if (jedis.hmset(key, StringByteIterator.getStringMap(values))
+          .equals("OK")) {
+        if (indexKeys) {
+          jedis.zadd(INDEX_KEY, hash(key), key);
+        }
+        return Status.OK;
+      }
+      return Status.ERROR;
+    } catch (IOException | JedisException e) {
+      return failed(e);
+    }
+  }
+
+  @Override
   public Status delete(String table, String key) {
-    return jedis.del(key) == 0 && jedis.zrem(INDEX_KEY, key) == 0 ? Status.ERROR
-        : Status.OK;
+    try {
+      // Both commands run: the original short-circuit skipped ZREM whenever DEL removed the key.
+      long removed = jedis.del(key);
+      long unindexed = indexKeys ? jedis.zrem(INDEX_KEY, key) : 0;
+      return removed == 0 && unindexed == 0 ? Status.ERROR : Status.OK;
+    } catch (JedisException e) {
+      return failed(e);
+    }
   }
 
   @Override
   public Status update(String table, String key,
       Map<String, ByteIterator> values) {
-    return jedis.hmset(key, StringByteIterator.getStringMap(values))
-        .equals("OK") ? Status.OK : Status.ERROR;
+    try {
+      if (stringEncoding) {
+        Map<String, String> record = StringByteIterator.getStringMap(values);
+        if (record.size() < fieldCount) {
+          // A partial update must keep the fields it doesn't set: read, merge, write. Not atomic.
+          String current = jedis.get(key);
+          if (current == null) {
+            return Status.ERROR;
+          }
+          Map<String, String> merged = decode(current);
+          merged.putAll(record);
+          record = merged;
+        }
+        return "OK".equals(jedis.set(key, encode(record))) ? Status.OK : Status.ERROR;
+      }
+      return jedis.hmset(key, StringByteIterator.getStringMap(values))
+          .equals("OK") ? Status.OK : Status.ERROR;
+    } catch (IOException | JedisException e) {
+      return failed(e);
+    }
   }
 
   @Override
   public Status scan(String table, String startkey, int recordcount,
       Set<String> fields, Vector<HashMap<String, ByteIterator>> result) {
-    Set<String> keys = jedis.zrangeByScore(INDEX_KEY, hash(startkey),
-        Double.POSITIVE_INFINITY, 0, recordcount);
+    if (!indexKeys) {
+      return Status.NOT_IMPLEMENTED;
+    }
+    Set<String> keys;
+    try {
+      keys = jedis.zrangeByScore(INDEX_KEY, hash(startkey),
+          Double.POSITIVE_INFINITY, 0, recordcount);
+    } catch (JedisException e) {
+      return failed(e);
+    }
 
     HashMap<String, ByteIterator> values;
     for (String key : keys) {

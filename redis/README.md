@@ -42,6 +42,13 @@ Set host, port, password, and cluster mode in the workload you plan to run.
 - `redis.cluster`
   * Set the cluster parameter to `true` if redis cluster mode is enabled.
   * Default is `false`.
+- `redis.encoding`
+  * `hash` (default) stores each record as a Redis hash, written with `HMSET` and read with `HGETALL`/`HMGET`.
+  * `string` stores each record as one JSON string value, written with `SET` and read with `GET`, for servers
+    without hashes. An update that sets only some fields reads, merges and writes the record, which is not
+    atomic. Scans are not supported: the client refuses to start when `scanproportion` is above 0.
+  * Keys are added to the `_indices` sorted set only in `hash` mode, and only when `scanproportion` is above 0.
+    Load and run with the same workload file, so the index exists when a run scans.
 
 Or, you can set configs with the shell command, EG:
 
