@@ -38,7 +38,6 @@ import org.apache.http.client.methods.HttpPut;
 import org.apache.http.entity.ContentType;
 import org.apache.http.entity.StringEntity;
 import org.apache.http.entity.InputStreamEntity;
-import org.apache.http.impl.NoConnectionReuseStrategy;
 import org.apache.http.impl.client.CloseableHttpClient;
 import org.apache.http.impl.client.DefaultHttpRequestRetryHandler;
 import org.apache.http.impl.client.HttpClientBuilder;
@@ -87,6 +86,7 @@ public class SyncGateway3Client extends DB {
   private static final String MEMCACHED_PORT = "memcached.port";
   private static final String DEFAULT_USERNAME_PREFIX = "sg-user-";
   private static final String DEFAULT_CHANNEL_PREFIX = "channel-";
+  private static final String COLLECTION_PREFIX = "collection-";
   private static final String DEFAULT_USER_PASSWORD = "syncgateway.password";
   private static final String USE_CAPELLA = "syncgateway.usecapella";
   private static final String ADMIN_NAME = "syncgateway.adminname";
@@ -303,7 +303,7 @@ public class SyncGateway3Client extends DB {
 
     int count = 0;
     for (String coll : collections) {
-      collectionUsers.put(coll, count * usersPerCollection);
+      collectionUsers.put(coll, firstUserForCollection(coll, count));
       ++count;
     }
     collectionUsers.put(_DEFAULT, 0);
@@ -827,7 +827,7 @@ public class SyncGateway3Client extends DB {
     String changesFeedEndpoint = "_changes?since=" + sequenceSince + "&feed=normal&" + includeDocsParam;
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -875,7 +875,7 @@ public class SyncGateway3Client extends DB {
         + includeDocsParam;
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -929,7 +929,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + getChannelForUser();
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1006,7 +1006,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + getChannelForUser();
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1078,7 +1078,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + channel;
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1161,7 +1161,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + channel;
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1182,11 +1182,11 @@ public class SyncGateway3Client extends DB {
     long startTime = System.nanoTime();
     try {
       response = restClient.execute(request);
-    } catch (Exception e) {
+    } catch (IOException e) {
+      // response is always null here, closing it only replaced the real error with an NPE
+      timer.interrupt();
       System.err.println("_change Request Failed with exception " + e);
-      response.close();
-      restClient.close();
-      return lastseq;
+      throw e;
     }
     long endTime = System.nanoTime();
     boolean docFound = false;
@@ -1266,7 +1266,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + getChannelForUser();
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1329,7 +1329,7 @@ public class SyncGateway3Client extends DB {
         "&filter=sync_gateway/bychannel&channels=" + getChannelForUser();
     String fullUrl = http + getRandomHost() + ":" + port + documentEndpoint + getKeyspace(scope, coll) + "/"
         + changesFeedEndpoint;
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -1399,7 +1399,7 @@ public class SyncGateway3Client extends DB {
     if (useAuth && !basicAuth) {
       request.setHeader("Cookie", "SyncGatewaySession=" + getSessionCookieByUser(currentIterationUser));
     }
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     for (int i = 0; i < headers.length; i = i + 2) {
@@ -1460,7 +1460,7 @@ public class SyncGateway3Client extends DB {
     if (useAuth) {
       request.setHeader("Cookie", "SyncGatewaySession=" + getSessionCookieByUser(currentIterationUser));
     }
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     int responseCode = 200;
@@ -1511,7 +1511,7 @@ public class SyncGateway3Client extends DB {
     if (useAuth) {
       request.setHeader("Cookie", "SyncGatewaySession=" + getSessionCookieByUser(currentIterationUser));
     }
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     int responseCode = 200;
@@ -1571,7 +1571,7 @@ public class SyncGateway3Client extends DB {
   }
 
   private int defaultHttpGet(String endpoint, Map<String, ByteIterator> result) throws IOException {
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(endpoint);
@@ -1617,7 +1617,7 @@ public class SyncGateway3Client extends DB {
   }
 
   private int deltaSyncHttpGet(String endpoint, Map<String, ByteIterator> result) throws IOException {
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     int responseCode = 200;
@@ -1665,7 +1665,7 @@ public class SyncGateway3Client extends DB {
       fullUrl = http + getRandomHost() + ":" + portAdmin + createSessionEndpoint;
     }
     HttpPost request = new HttpPost(fullUrl);
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     String sessionCookie = null;
@@ -1764,7 +1764,7 @@ public class SyncGateway3Client extends DB {
   }
 
   private String getResponseBody(String endpoint) throws IOException {
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     int responseCode = 200;
@@ -1957,10 +1957,21 @@ public class SyncGateway3Client extends DB {
         userCollections.put(scope, Collections.singletonList(_DEFAULT));
       } else {
         int currCollectionId = (int) (id / usersPerCollection) + 1;
-        userCollections.put(scope, Collections.singletonList("collection-" + currCollectionId));
+        userCollections.put(scope, Collections.singletonList(COLLECTION_PREFIX + currCollectionId));
       }
     }
     return userCollections;
+  }
+
+  private int firstUserForCollection(String coll, int position) {
+    if (coll.startsWith(COLLECTION_PREFIX)) {
+      try {
+        return (Integer.parseInt(coll.substring(COLLECTION_PREFIX.length())) - 1) * usersPerCollection;
+      } catch (NumberFormatException e) {
+        // not a collection-N name, fall back to its position
+      }
+    }
+    return position * usersPerCollection;
   }
 
   private String buildDocumentFromMap(String key, Map<String, ByteIterator> values) {
@@ -2119,7 +2130,7 @@ public class SyncGateway3Client extends DB {
     } else {
       fullUrl = http + getRandomHost() + ":" + portAdmin + dbEndpoint;
     }
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request = new HttpGet(fullUrl);
@@ -2188,10 +2199,13 @@ public class SyncGateway3Client extends DB {
     requestBuilder = requestBuilder.setConnectionRequestTimeout(readTimeout);
     requestBuilder = requestBuilder.setSocketTimeout(readTimeout);
     HttpClientBuilder clientBuilder = HttpClientBuilder.create().setDefaultRequestConfig(requestBuilder.build());
+    // Keep connections alive and reuse them. Opening a new TCP connection per request leaves every
+    // socket in TIME_WAIT on the client and exhausts the ephemeral port range
+    // (java.net.BindException: Cannot assign requested address). Stale pooled connections are
+    // re-validated by the pool after inactivity and retried by the retry handler.
     return clientBuilder.setConnectionManagerShared(true)
         .setMaxConnTotal(this.connMaxTotal).setMaxConnPerRoute(this.connMaxPerRoute)
-        .setRetryHandler(new DefaultHttpRequestRetryHandler(2, true))
-        .setConnectionReuseStrategy(new NoConnectionReuseStrategy()).build();
+        .setRetryHandler(new DefaultHttpRequestRetryHandler(2, true)).build();
   }
 
   private net.spy.memcached.MemcachedClient createMemcachedClient(String memHost, int memPort)
@@ -2357,7 +2371,7 @@ public class SyncGateway3Client extends DB {
   }
 
   private void syncLocalSequenceWithSyncGatewayForUserAndGlobally(String userName) throws IOException {
-    requestTimedout.setIsSatisfied(false);
+    requestTimedout = new Criteria(false);
     Thread timer = new Thread(new Timer(execTimeout, requestTimedout));
     timer.start();
     HttpGet request;
@@ -2423,11 +2437,11 @@ public class SyncGateway3Client extends DB {
   }
 
   private String getSessionCookieByUser(String userName) throws IOException {
-    String sessionCookie = memcachedClient.get(currentIterationUser).toString();
+    Object sessionCookie = memcachedClient.get(userName);
     if (sessionCookie == null) {
-      throw new IOException("No session cookie stored for user + " + userName);
+      throw new IOException("No session cookie stored for user " + userName);
     }
-    return sessionCookie;
+    return sessionCookie.toString();
   }
 
   /**
@@ -2472,7 +2486,7 @@ public class SyncGateway3Client extends DB {
   }
 
   class Criteria {
-    private boolean isSatisfied;
+    private volatile boolean isSatisfied;
 
     public Criteria(boolean isSatisfied) {
       this.isSatisfied = isSatisfied;
